@@ -16,8 +16,10 @@ from collections import Counter
 from functools import wraps
 
 import requests
+import psycopg
 from dotenv import load_dotenv
 from flask import Flask, flash, g, jsonify, redirect, render_template, request, session, url_for
+from psycopg.rows import dict_row
 from werkzeug.security import check_password_hash, generate_password_hash
 
 load_dotenv()
@@ -26,6 +28,12 @@ app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # 5 MB upload cap
 app.config["SECRET_KEY"] = os.getenv("FLASK_SECRET_KEY") or secrets.token_hex(32)
 app.config["DATABASE"] = os.getenv("DATABASE_PATH", os.path.join(app.instance_path, "catchup.sqlite3"))
+
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+USE_POSTGRES = bool(DATABASE_URL)
+DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError, psycopg.IntegrityError)
 
 API_KEY = os.getenv("OPENROUTER_API_KEY", "")
 BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
@@ -40,23 +48,45 @@ MAX_MSG_CHARS = 600
 # --------------------------------------------------------------------------
 def get_db():
     if "db" not in g:
-        os.makedirs(os.path.dirname(app.config["DATABASE"]), exist_ok=True)
-        g.db = sqlite3.connect(app.config["DATABASE"])
-        g.db.row_factory = sqlite3.Row
+        if USE_POSTGRES:
+            g.db = psycopg.connect(DATABASE_URL, row_factory=dict_row)
+        else:
+            os.makedirs(os.path.dirname(app.config["DATABASE"]), exist_ok=True)
+            g.db = sqlite3.connect(app.config["DATABASE"])
+            g.db.row_factory = sqlite3.Row
     return g.db
 
 
+def db_query(sql: str, params=()):
+    """Execute a SQL statement, adapting '?' placeholders for PostgreSQL."""
+    if USE_POSTGRES:
+        sql = sql.replace("?", "%s")
+    return get_db().execute(sql, params)
+
+
 def init_db():
-    get_db().execute(
-        """CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            email TEXT NOT NULL UNIQUE COLLATE NOCASE,
-            password_hash TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )"""
-    )
-    get_db().commit()
+    db = get_db()
+    if USE_POSTGRES:
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS users (
+                id SERIAL PRIMARY KEY,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+    else:
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+    db.commit()
 
 
 @app.teardown_appcontext
@@ -80,7 +110,7 @@ def login_required(view):
 def current_user():
     if "user_id" not in session:
         return None
-    return get_db().execute("SELECT id, name, email FROM users WHERE id = ?", (session["user_id"],)).fetchone()
+    return db_query("SELECT id, name, email FROM users WHERE id = ?", (session["user_id"],)).fetchone()
 
 
 with app.app_context():
@@ -394,15 +424,25 @@ def register():
         else:
             try:
                 db = get_db()
-                cur = db.execute(
-                    "INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)",
-                    (name, email, generate_password_hash(password)),
-                )
+                pw_hash = generate_password_hash(password)
+                if USE_POSTGRES:
+                    cur = db_query(
+                        "INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?) RETURNING id",
+                        (name, email, pw_hash),
+                    )
+                    user_id = cur.fetchone()["id"]
+                else:
+                    cur = db_query(
+                        "INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)",
+                        (name, email, pw_hash),
+                    )
+                    user_id = cur.lastrowid
                 db.commit()
                 session.clear()
-                session["user_id"] = cur.lastrowid
+                session["user_id"] = user_id
                 return redirect(url_for("index"))
-            except sqlite3.IntegrityError:
+            except DB_INTEGRITY_ERRORS:
+                db.rollback()
                 flash("An account with that email already exists. Please sign in.", "danger")
     return render_template("auth.html", mode="register")
 
@@ -414,7 +454,7 @@ def login():
     if request.method == "POST":
         email = request.form.get("email", "").strip().lower()
         password = request.form.get("password", "")
-        user = get_db().execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        user = db_query("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
         if user is None or not check_password_hash(user["password_hash"], password):
             flash("Incorrect email or password.", "danger")
         else:
