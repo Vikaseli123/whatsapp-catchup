@@ -25,8 +25,18 @@ $("#form").addEventListener("submit", async (event) => {
   $("#out").innerHTML = `<div class="card app-card empty-state"><div class="card-body"><div class="loader"><span></span><span></span><span></span></div><p class="mt-3 mb-0">Sorting what’s urgent from what’s noise…</p></div></div>`;
   try {
     const response = await fetch("/analyze", { method: "POST", body: new FormData(event.target) });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "Something went wrong");
+    const raw = await response.text();
+    let data = null;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      throw new Error(
+        response.status >= 500
+          ? `Server timed out or returned an error (HTTP ${response.status}). Try fewer messages or a faster model.`
+          : `Unexpected server response (HTTP ${response.status}).`
+      );
+    }
+    if (!response.ok) throw new Error(data?.error || `Request failed (HTTP ${response.status})`);
     render(data);
   } catch (error) {
     $("#out").innerHTML = `<div class="error-box"><strong>Couldn’t summarise that.</strong><br>${esc(error.message)}</div>`;

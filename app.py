@@ -299,14 +299,21 @@ def call_llm(system, user, model):
         "temperature": 0.2,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
     }
-    r = requests.post(f"{BASE_URL}/chat/completions", headers=headers, json=payload, timeout=180)
+    r = requests.post(f"{BASE_URL}/chat/completions", headers=headers, json=payload, timeout=90)
     if r.status_code != 200:
         try:
             detail = r.json().get("error", {}).get("message", r.text)
         except Exception:
             detail = r.text
         raise RuntimeError(f"LLM API error {r.status_code}: {detail}")
-    return r.json()["choices"][0]["message"]["content"]
+    data = r.json()
+    if "error" in data and "choices" not in data:
+        msg = data["error"].get("message", str(data["error"])) if isinstance(data["error"], dict) else str(data["error"])
+        raise RuntimeError(f"LLM API error: {msg}")
+    try:
+        return data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise RuntimeError("LLM returned an unexpected response structure.") from exc
 
 
 def llm_json(system, user, model, tries=2):
@@ -541,6 +548,13 @@ def analyze():
         parts=len(chunks), failed_parts=failed,
     )
     return jsonify(result)
+
+
+@app.errorhandler(500)
+def handle_internal_error(err):
+    if request.path == "/analyze":
+        return jsonify(error="Server error while analysing chat. Check Render logs for details."), 500
+    return "Internal Server Error", 500
 
 
 if __name__ == "__main__":
