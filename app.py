@@ -21,6 +21,7 @@ from dotenv import load_dotenv
 from flask import Flask, flash, g, jsonify, redirect, render_template, request, session, url_for
 from psycopg.rows import dict_row
 from werkzeug.security import check_password_hash, generate_password_hash
+from db_session_sync import record_user_session
 
 load_dotenv()
 
@@ -546,6 +547,27 @@ def analyze():
     result["stats"].update(
         mentions=len(stats["mention_ids"]), dropped=dropped, model=model,
         parts=len(chunks), failed_parts=failed,
+    )
+
+    # --- Insert here: persist dynamic session metadata & extracted items ---
+    chat_label = (
+        upload.filename
+        if (upload and upload.filename)
+        else f"Chat ({stats['first_date']} - {stats['last_date']})".strip(" ()-")
+    )
+    participant_rows = [
+        {"member_name": name, "is_current_user": name.lower() in {a.lower() for a in aliases}}
+        for name in ({m["sender"] for m in msgs if m["sender"] and m["sender"] != "?"} | set(group_members))
+    ]
+    record_user_session(
+        user_id=session["user_id"],
+        chat_label=chat_label,
+        model_used=model,
+        is_group_chat=stats["is_group"],
+        message_count=stats["messages"],
+        summary_text=result.get("tldr", ""),
+        llm_output=result,
+        participants=participant_rows,
     )
     return jsonify(result)
 
