@@ -62,11 +62,18 @@ def extract_items_dynamically(llm_output: dict | list | None) -> list[dict]:
             if isinstance(content, list):
                 for entry in content:
                     if isinstance(entry, dict):
+                        source = entry.get("source") if isinstance(entry.get("source"), dict) else {}
+                        sender_name = (
+                            source.get("sender")
+                            or entry.get("sender")
+                            or entry.get("sender_name")
+                            or entry.get("from")
+                        )
                         normalized.append({
                             "llm_section_label": label,
-                            "sender_name": entry.get("sender") or entry.get("sender_name"),
-                            "title": str(entry.get("title") or entry.get("heading") or entry.get("text") or label).strip(),
-                            "detail_text": str(entry.get("detail") or entry.get("detail_text") or entry.get("text") or entry.get("title") or label).strip(),
+                            "sender_name": sender_name,
+                            "title": str(entry.get("title") or entry.get("task") or entry.get("decision") or entry.get("what") or entry.get("heading") or entry.get("text") or label).strip(),
+                            "detail_text": str(entry.get("detail") or entry.get("summary") or entry.get("detail_text") or entry.get("text") or entry.get("task") or entry.get("decision") or entry.get("what") or entry.get("title") or label).strip(),
                             "urgency_level": entry.get("urgency") or entry.get("urgency_level") or "GENERAL",
                             "mention_scope": entry.get("mention_scope") or entry.get("scope") or "NONE",
                         })
