@@ -518,6 +518,12 @@ def analyze():
     except ValueError:
         last_n = 0
 
+    if last_n > 0:
+        lines = raw.splitlines()
+        keep_lines = max(2000, last_n * 25)
+        if len(lines) > keep_lines:
+            raw = "\n".join(lines[-keep_lines:])
+
     msgs = parse_chat(raw)
     if last_n > 0:
         msgs = msgs[-last_n:]

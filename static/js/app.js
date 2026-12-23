@@ -30,9 +30,10 @@ $("#form").addEventListener("submit", async (event) => {
     try {
       data = JSON.parse(raw);
     } catch {
+      const snippet = raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 140);
       throw new Error(
         response.status >= 500
-          ? `Server timed out or returned an error (HTTP ${response.status}). Try fewer messages or a faster model.`
+          ? `Server error (HTTP ${response.status})${snippet ? `: ${snippet}` : ". Try fewer messages or a faster model."}`
           : `Unexpected server response (HTTP ${response.status}).`
       );
     }
