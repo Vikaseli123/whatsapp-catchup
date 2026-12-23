@@ -300,7 +300,7 @@ def call_llm(system, user, model):
         "temperature": 0.2,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
     }
-    r = requests.post(f"{BASE_URL}/chat/completions", headers=headers, json=payload, timeout=25)
+    r = requests.post(f"{BASE_URL}/chat/completions", headers=headers, json=payload, timeout=(5, 20))
     if r.status_code != 200:
         try:
             detail = r.json().get("error", {}).get("message", r.text)
@@ -318,15 +318,16 @@ def call_llm(system, user, model):
 
 
 def llm_json(system, user, model, tries=2):
-    """Call the model and parse JSON; retry once on bad JSON or a rate limit."""
+    """Call the model and parse JSON; retry once only if within Gunicorn's 30s budget."""
+    started = time.monotonic()
     for attempt in range(tries):
         try:
             return extract_json(call_llm(system, user, model))
         except (ValueError, json.JSONDecodeError):
-            if attempt == tries - 1:
+            if attempt == tries - 1 or (time.monotonic() - started) > 10:
                 raise
         except RuntimeError as e:
-            if "429" in str(e) and attempt < tries - 1:
+            if "429" in str(e) and attempt < tries - 1 and (time.monotonic() - started) <= 10:
                 time.sleep(2)
                 continue
             raise
@@ -575,10 +576,11 @@ def analyze():
     return jsonify(result)
 
 
-@app.errorhandler(500)
+@app.errorhandler(Exception)
 def handle_internal_error(err):
     if request.path == "/analyze":
-        return jsonify(error="Server error while analysing chat. Check Render logs for details."), 500
+        app.logger.exception("Unhandled error in /analyze: %s", err)
+        return jsonify(error=f"Server error ({type(err).__name__}): {err}"), 500
     return "Internal Server Error", 500
 
 
