@@ -10,7 +10,9 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
+import uuid
 import zipfile
 from collections import Counter
 from functools import wraps
@@ -101,7 +103,7 @@ def login_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
         if "user_id" not in session:
-            if request.path == "/analyze":
+            if request.path.startswith("/analyze"):
                 return jsonify(error="Please sign in to analyse a chat."), 401
             return redirect(url_for("login"))
         return view(*args, **kwargs)
@@ -491,6 +493,65 @@ def read_upload(upload):
     return data.decode("utf-8", errors="ignore")
 
 
+JOBS: dict[str, dict] = {}
+JOBS_LOCK = threading.Lock()
+
+
+def _set_job(job_id: str, payload: dict):
+    with JOBS_LOCK:
+        if job_id in JOBS:
+            JOBS[job_id].update(payload)
+
+
+def _run_analysis_job(job_id, user_id, chunks, dropped, me_label, stats, model, by_id, chat_label, participant_rows):
+    try:
+        results, failed = [], 0
+        for chunk in chunks:
+            try:
+                results.append(analyse_chunk(chunk, me_label, stats, model))
+            except (RuntimeError, requests.RequestException) as e:
+                if not results:
+                    _set_job(job_id, {"status": "error", "error": str(e), "code": 502})
+                    return
+                failed += 1
+            except (ValueError, json.JSONDecodeError):
+                failed += 1
+        if not results:
+            _set_job(job_id, {
+                "status": "error",
+                "error": "The model replied in an unexpected format. Try again or pick a stronger model.",
+                "code": 502,
+            })
+            return
+
+        result = merge_results(results, model)
+        result = attach_quotes(result, by_id)
+        result["stats"] = {k: stats[k] for k in ("messages", "participants", "top_talkers", "first_date", "last_date")}
+        result["stats"].update(
+            mentions=len(stats["mention_ids"]), dropped=dropped, model=model,
+            parts=len(chunks), failed_parts=failed,
+        )
+
+        try:
+            record_user_session(
+                user_id=user_id,
+                chat_label=chat_label,
+                model_used=model,
+                is_group_chat=stats["is_group"],
+                message_count=stats["messages"],
+                summary_text=result.get("tldr", ""),
+                llm_output=result,
+                participants=participant_rows,
+            )
+        except Exception as exc:
+            app.logger.exception("Failed to record user session: %s", exc)
+
+        _set_job(job_id, {"status": "done", "result": result})
+    except Exception as exc:
+        app.logger.exception("Analysis job %s failed: %s", job_id, exc)
+        _set_job(job_id, {"status": "error", "error": f"Server error ({type(exc).__name__}): {exc}", "code": 500})
+
+
 @app.route("/analyze", methods=["POST"])
 @login_required
 def analyze():
@@ -534,29 +595,6 @@ def analyze():
 
     stats = local_signals(msgs, aliases, group_members)
     chunks, dropped = make_chunks(msgs)
-
-    results, failed = [], 0
-    for chunk in chunks:
-        try:
-            results.append(analyse_chunk(chunk, me_label, stats, model))
-        except (RuntimeError, requests.RequestException) as e:
-            if not results:          # first part failed: usually key, credits or rate limit
-                return jsonify(error=str(e)), 502
-            failed += 1
-        except (ValueError, json.JSONDecodeError):
-            failed += 1
-    if not results:
-        return jsonify(error="The model replied in an unexpected format. Try again or pick a stronger model."), 502
-
-    result = merge_results(results, model)
-    result = attach_quotes(result, {m["id"]: m for m in msgs})
-    result["stats"] = {k: stats[k] for k in ("messages", "participants", "top_talkers", "first_date", "last_date")}
-    result["stats"].update(
-        mentions=len(stats["mention_ids"]), dropped=dropped, model=model,
-        parts=len(chunks), failed_parts=failed,
-    )
-
-    # --- Insert here: persist dynamic session metadata & extracted items ---
     chat_label = (
         upload.filename
         if (upload and upload.filename)
@@ -566,26 +604,45 @@ def analyze():
         {"member_name": name, "is_current_user": name.lower() in {a.lower() for a in aliases}}
         for name in ({m["sender"] for m in msgs if m["sender"] and m["sender"] != "?"} | set(group_members))
     ]
-    try:
-        record_user_session(
-            user_id=session["user_id"],
-            chat_label=chat_label,
-            model_used=model,
-            is_group_chat=stats["is_group"],
-            message_count=stats["messages"],
-            summary_text=result.get("tldr", ""),
-            llm_output=result,
-            participants=participant_rows,
-        )
-    except Exception as exc:
-        app.logger.exception("Failed to record user session: %s", exc)
-    return jsonify(result)
+    by_id = {m["id"]: m for m in msgs}
+    user_id = session["user_id"]
+
+    job_id = uuid.uuid4().hex
+    now = time.monotonic()
+    with JOBS_LOCK:
+        stale = [k for k, v in JOBS.items() if now - v["created"] > 600]
+        for k in stale:
+            JOBS.pop(k, None)
+        JOBS[job_id] = {"status": "running", "user_id": user_id, "created": now}
+
+    threading.Thread(
+        target=_run_analysis_job,
+        args=(job_id, user_id, chunks, dropped, me_label, stats, model, by_id, chat_label, participant_rows),
+        daemon=True,
+    ).start()
+    return jsonify(job_id=job_id), 202
+
+
+@app.route("/analyze/status/<job_id>", methods=["GET"])
+@login_required
+def analyze_status(job_id):
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job or job["user_id"] != session["user_id"]:
+            return jsonify(error="Analysis session expired or not found. Please try again."), 404
+        if job["status"] == "running":
+            return jsonify(status="running")
+        JOBS.pop(job_id, None)
+
+    if job["status"] == "error":
+        return jsonify(status="error", error=job["error"]), job.get("code", 502)
+    return jsonify(status="done", result=job["result"])
 
 
 @app.errorhandler(Exception)
 def handle_internal_error(err):
-    if request.path == "/analyze":
-        app.logger.exception("Unhandled error in /analyze: %s", err)
+    if request.path.startswith("/analyze"):
+        app.logger.exception("Unhandled error in %s: %s", request.path, err)
         return jsonify(error=f"Server error ({type(err).__name__}): {err}"), 500
     return "Internal Server Error", 500
 
