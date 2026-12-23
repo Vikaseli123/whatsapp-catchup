@@ -300,7 +300,7 @@ def call_llm(system, user, model):
         "temperature": 0.2,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
     }
-    r = requests.post(f"{BASE_URL}/chat/completions", headers=headers, json=payload, timeout=90)
+    r = requests.post(f"{BASE_URL}/chat/completions", headers=headers, json=payload, timeout=25)
     if r.status_code != 200:
         try:
             detail = r.json().get("error", {}).get("message", r.text)
@@ -327,7 +327,7 @@ def llm_json(system, user, model, tries=2):
                 raise
         except RuntimeError as e:
             if "429" in str(e) and attempt < tries - 1:
-                time.sleep(6)
+                time.sleep(2)
                 continue
             raise
 
@@ -559,16 +559,19 @@ def analyze():
         {"member_name": name, "is_current_user": name.lower() in {a.lower() for a in aliases}}
         for name in ({m["sender"] for m in msgs if m["sender"] and m["sender"] != "?"} | set(group_members))
     ]
-    record_user_session(
-        user_id=session["user_id"],
-        chat_label=chat_label,
-        model_used=model,
-        is_group_chat=stats["is_group"],
-        message_count=stats["messages"],
-        summary_text=result.get("tldr", ""),
-        llm_output=result,
-        participants=participant_rows,
-    )
+    try:
+        record_user_session(
+            user_id=session["user_id"],
+            chat_label=chat_label,
+            model_used=model,
+            is_group_chat=stats["is_group"],
+            message_count=stats["messages"],
+            summary_text=result.get("tldr", ""),
+            llm_output=result,
+            participants=participant_rows,
+        )
+    except Exception as exc:
+        app.logger.exception("Failed to record user session: %s", exc)
     return jsonify(result)
 
 

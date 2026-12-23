@@ -3,9 +3,11 @@ import psycopg
 
 
 def get_db_connection():
-    db_url = os.environ.get("DATABASE_URL")
+    db_url = (os.environ.get("DATABASE_URL") or "").strip()
     if not db_url:
         raise RuntimeError("DATABASE_URL environment variable is not set.")
+    if db_url.startswith("postgres://"):
+        db_url = db_url.replace("postgres://", "postgresql://", 1)
     return psycopg.connect(db_url)
 
 
